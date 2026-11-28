@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Pijonier contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The API against a fake Docker Engine: a small HTTP server on a Unix socket that answers the
-//! one request the server makes, with a made-up container list.
+//! The API against a fake container engine: a small HTTP server on a Unix socket that answers
+//! the few requests the server makes, with made-up data.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -14,50 +14,51 @@ use axum::http::{Request, StatusCode};
 use axum::routing::get;
 use http_body_util::BodyExt;
 use pijonier::api::{AppState, router};
-use pijonier::docker::DockerHandle;
+use pijonier::engine::Engine;
+use pijonier::store::Store;
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tower::ServiceExt;
 
-/// Two dev containers and one ordinary container, as `GET /containers/json` answers them.
+/// Containers as `GET /containers/json` answers them: one per declared project, one of a project
+/// nobody declared, and one with no Pijonier label at all.
 fn containers() -> Value {
     json!([
         {
             "Id": "1111",
-            "Names": ["/zeta-devcontainer"],
-            "Image": "vsc-zeta-example",
+            "Names": ["/acme-dev"],
+            "Image": "example-acme",
             "Created": 1_700_000_100,
-            "State": "exited",
-            "Status": "Exited (0) 2 days ago",
-            "Labels": {
-                "devcontainer.local_folder": "/home/example/src/zeta",
-                "devcontainer.config_file": "/home/example/src/zeta/.devcontainer/devcontainer.json"
-            }
+            "State": "running",
+            "Status": "Up 3 hours",
+            "Labels": { "pijonier.project": "acme" }
         },
         {
             "Id": "2222",
-            "Names": ["/alpha-devcontainer"],
-            "Image": "vsc-alpha-example",
+            "Names": ["/stranger-dev"],
+            "Image": "example-stranger",
             "Created": 1_700_000_000,
             "State": "running",
             "Status": "Up 3 hours",
-            "Labels": { "devcontainer.local_folder": "/home/example/src/alpha" }
+            "Labels": { "pijonier.project": "stranger" }
         },
         {
             "Id": "3333",
             "Names": ["/a-database"],
             "Image": "example-db",
             "Created": 1_700_000_000,
-            "State": "running",
-            "Status": "Up 3 hours",
+            "State": "exited",
+            "Status": "Exited (0) 2 days ago",
             "Labels": {}
         }
     ])
 }
 
-/// Serves a fake Docker Engine on `path`, and returns where the query strings it receives go.
-async fn fake_docker(path: &Path) -> Arc<Mutex<Vec<String>>> {
+/// Serves a fake engine on `path`, rootless or not, and returns where the query strings of its
+/// container listings go.
+async fn fake_engine(path: &Path, rootless: bool) -> Arc<Mutex<Vec<String>>> {
     let queries = Arc::new(Mutex::new(Vec::new()));
     let list = get(
         |State(queries): State<Arc<Mutex<Vec<String>>>>, RawQuery(query): RawQuery| async move {
@@ -65,130 +66,188 @@ async fn fake_docker(path: &Path) -> Arc<Mutex<Vec<String>>> {
             axum::Json(containers())
         },
     );
+    let security_options = if rootless {
+        json!(["name=seccomp,profile=default", "name=rootless"])
+    } else {
+        json!(["name=seccomp,profile=default"])
+    };
+    let info = get(move || {
+        let security_options = security_options.clone();
+        async move { axum::Json(json!({ "SecurityOptions": security_options })) }
+    });
+    let version = get(|| async { axum::Json(json!({ "ApiVersion": "1.47" })) });
     // The client puts the API version in the path once it has negotiated one.
     let app = Router::new()
         .route("/containers/json", list.clone())
         .route("/{version}/containers/json", list)
-        .route(
-            "/version",
-            get(|| async { axum::Json(json!({ "ApiVersion": "1.47" })) }),
-        )
+        .route("/info", info.clone())
+        .route("/{version}/info", info)
+        .route("/version", version)
         .with_state(queries.clone());
     let listener = UnixListener::bind(path).unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     queries
 }
 
-fn docker_at(path: &Path) -> DockerHandle {
-    DockerHandle::unix(path)
+/// A project folder holding a `devcontainer.json`.
+fn project_folder(dir: &TempDir, name: &str) -> PathBuf {
+    let folder = dir.path().join("src").join(name);
+    std::fs::create_dir_all(folder.join(".devcontainer")).unwrap();
+    std::fs::write(folder.join(".devcontainer/devcontainer.json"), "{}").unwrap();
+    folder
 }
 
-async fn get_json(app: Router, uri: &str) -> (StatusCode, Value) {
-    let response = app
-        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+fn app(engine_socket: &Path) -> Router {
+    router(AppState {
+        engine: Engine::new(engine_socket),
+        store: Store::in_memory().unwrap(),
+    })
+}
+
+async fn request(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let body = response.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&body).unwrap())
+    let body = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    (status, body)
+}
+
+async fn get_json(app: &Router, uri: &str) -> (StatusCode, Value) {
+    request(app, Request::get(uri).body(Body::empty()).unwrap()).await
+}
+
+async fn add(app: &Router, name: &str, folder: &Path) -> (StatusCode, Value) {
+    let body = json!({ "name": name, "folder": folder }).to_string();
+    request(
+        app,
+        Request::post("/v1/projects")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await
 }
 
 #[tokio::test]
-async fn projects_are_the_dev_containers_sorted_by_name() {
+async fn declared_projects_are_listed_with_their_containers_only() {
     let dir = tempfile::tempdir().unwrap();
-    let docker_socket = dir.path().join("docker.sock");
-    let queries = fake_docker(&docker_socket).await;
-    let app = router(AppState {
-        docker: docker_at(&docker_socket),
-    });
+    let engine = dir.path().join("engine.sock");
+    let queries = fake_engine(&engine, true).await;
+    let app = app(&engine);
+    let acme = project_folder(&dir, "acme");
+    let zeta = project_folder(&dir, "zeta");
+    assert_eq!(add(&app, "zeta", &zeta).await.0, StatusCode::CREATED);
+    assert_eq!(add(&app, "acme", &acme).await.0, StatusCode::CREATED);
 
-    let (status, body) = get_json(app, "/v1/projects").await;
+    let (status, body) = get_json(&app, "/v1/projects").await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body,
-        json!([
-            {
-                "name": "alpha",
-                "folder": "/home/example/src/alpha",
-                "config_file": null,
-                "container": {
-                    "id": "2222",
-                    "name": "alpha-devcontainer",
-                    "image": "vsc-alpha-example",
-                    "state": "running",
-                    "status": "Up 3 hours",
-                    "created": 1_700_000_000
-                }
-            },
-            {
-                "name": "zeta",
-                "folder": "/home/example/src/zeta",
-                "config_file": "/home/example/src/zeta/.devcontainer/devcontainer.json",
-                "container": {
-                    "id": "1111",
-                    "name": "zeta-devcontainer",
-                    "image": "vsc-zeta-example",
-                    "state": "stopped",
-                    "status": "Exited (0) 2 days ago",
-                    "created": 1_700_000_100
-                }
-            }
-        ])
+        json!({
+            "projects": [
+                {
+                    "name": "acme",
+                    "folder": acme,
+                    "container": {
+                        "id": "1111",
+                        "name": "acme-dev",
+                        "image": "example-acme",
+                        "state": "running",
+                        "status": "Up 3 hours",
+                        "created": 1_700_000_100
+                    }
+                },
+                { "name": "zeta", "folder": zeta, "container": null }
+            ],
+            "engine_error": null
+        })
     );
-    // Stopped containers are asked for too, and only those of dev containers.
+    // Stopped containers are asked for too, and only those carrying the project label.
     let queries = queries.lock().unwrap();
-    assert_eq!(queries.len(), 1);
-    let query = urlencoding_decode(&queries[0]);
+    let query = percent_decode(queries.last().unwrap());
     assert!(query.contains("all=true"), "{query}");
-    assert!(query.contains("devcontainer.local_folder"), "{query}");
+    assert!(query.contains("pijonier.project"), "{query}");
 }
 
 #[tokio::test]
-async fn an_engine_that_does_not_answer_is_a_bad_gateway_with_a_message() {
+async fn an_engine_that_runs_as_root_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let app = router(AppState {
-        docker: docker_at(&dir.path().join("no-docker.sock")),
-    });
+    let engine = dir.path().join("engine.sock");
+    let queries = fake_engine(&engine, false).await;
+    let app = app(&engine);
+    add(&app, "acme", &project_folder(&dir, "acme")).await;
 
-    let (status, body) = get_json(app, "/v1/projects").await;
-
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    let message = body["error"].as_str().unwrap();
-    assert!(
-        message.starts_with("The Docker Engine of the host did not answer"),
-        "{message}"
-    );
-}
-
-#[tokio::test]
-async fn an_engine_that_comes_up_later_is_reached_at_the_next_request() {
-    let dir = tempfile::tempdir().unwrap();
-    let docker_socket = dir.path().join("docker.sock");
-    let app = router(AppState {
-        docker: docker_at(&docker_socket),
-    });
-    let (status, _) = get_json(app.clone(), "/v1/projects").await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-
-    fake_docker(&docker_socket).await;
-    let (status, body) = get_json(app, "/v1/projects").await;
-
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body.as_array().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn the_version_is_the_crate_version() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = router(AppState {
-        docker: docker_at(&dir.path().join("no-docker.sock")),
-    });
-
-    let (status, body) = get_json(app, "/v1/version").await;
+    let (status, body) = get_json(&app, "/v1/projects").await;
 
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({ "version": env!("CARGO_PKG_VERSION") }));
+    assert_eq!(body["projects"][0]["container"], Value::Null);
+    let error = body["engine_error"].as_str().unwrap();
+    assert!(error.contains("runs as root"), "{error}");
+    assert!(queries.lock().unwrap().is_empty(), "containers were listed");
+}
+
+#[tokio::test]
+async fn projects_are_listed_while_the_engine_is_down_and_reached_once_it_is_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("engine.sock");
+    let app = app(&engine);
+    add(&app, "acme", &project_folder(&dir, "acme")).await;
+
+    let (status, body) = get_json(&app, "/v1/projects").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["projects"][0]["name"], "acme");
+    assert_eq!(body["projects"][0]["container"], Value::Null);
+    let error = body["engine_error"].as_str().unwrap();
+    assert!(error.contains("did not answer"), "{error}");
+
+    fake_engine(&engine, true).await;
+    let (_, body) = get_json(&app, "/v1/projects").await;
+    assert_eq!(body["engine_error"], Value::Null);
+    assert_eq!(body["projects"][0]["container"]["id"], "1111");
+}
+
+#[tokio::test]
+async fn a_project_is_declared_once_with_a_valid_name_and_a_devcontainer() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(&dir.path().join("engine.sock"));
+    let acme = project_folder(&dir, "acme");
+
+    assert_eq!(add(&app, "acme", &acme).await.0, StatusCode::CREATED);
+
+    let (status, body) = add(&app, "acme", &project_folder(&dir, "other")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = add(&app, "Not A Name", &acme).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = add(&app, "empty", dir.path()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("devcontainer.json")
+    );
+}
+
+#[tokio::test]
+async fn a_removed_project_is_no_longer_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(&dir.path().join("engine.sock"));
+    add(&app, "acme", &project_folder(&dir, "acme")).await;
+    let delete = || {
+        Request::delete("/v1/projects/acme")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    assert_eq!(request(&app, delete()).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(request(&app, delete()).await.0, StatusCode::NOT_FOUND);
+    let (_, body) = get_json(&app, "/v1/projects").await;
+    assert_eq!(body["projects"], json!([]));
 }
 
 #[tokio::test]
@@ -196,9 +255,7 @@ async fn the_api_is_served_on_its_unix_socket() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("run").join("server.sock");
     let listener = pijonier::socket::bind(&socket).await.unwrap();
-    let app = router(AppState {
-        docker: docker_at(&dir.path().join("no-docker.sock")),
-    });
+    let app = app(&dir.path().join("engine.sock"));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let mut stream = UnixStream::connect(&socket).await.unwrap();
@@ -214,7 +271,7 @@ async fn the_api_is_served_on_its_unix_socket() {
 }
 
 /// Decodes the `%XX` escapes of a query string, enough to read the filters back.
-fn urlencoding_decode(query: &str) -> String {
+fn percent_decode(query: &str) -> String {
     let bytes = query.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
