@@ -1,0 +1,26 @@
+[package]
+name = "pijonier"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "The Pijonier server: drives the dev containers of the host for the apps and pij"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/pijonier/server"
+publish = false
+
+[dependencies]
+anyhow = "1"
+thiserror = "2"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+bollard = "0.21"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
