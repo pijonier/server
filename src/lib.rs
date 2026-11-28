@@ -5,6 +5,7 @@
 //! for the apps and `pij`.
 
 pub mod api;
-pub mod docker;
+pub mod engine;
 pub mod projects;
 pub mod socket;
+pub mod store;
